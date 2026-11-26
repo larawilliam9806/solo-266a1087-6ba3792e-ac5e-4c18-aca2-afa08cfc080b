@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -252,6 +252,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ------------------------------------------------------------------ request handler
     _lazy_engine: OnnxAnomalyEngine | None = None
 
+    async def _watch_disconnect(request: Request) -> None:
+        """Return as soon as the client connection drops.
+
+        Called only after the request body has been fully read, so the only
+        ASGI message that can still arrive is ``http.disconnect`` (uvicorn
+        pushes it the moment the socket closes).  Anything else is ignored.
+        """
+        while True:
+            message = await request.receive()
+            if message.get("type") == "http.disconnect":
+                return
+
+    async def _cancel_task(task: "asyncio.Task[Any]") -> None:
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+
+    def _client_gone_response(settings_: Settings) -> JSONResponse:
+        # The peer is gone, so this body is never delivered (uvicorn drops
+        # sends on a disconnected cycle); it only documents the outcome.
+        return JSONResponse(
+            status_code=499,
+            content=_error_body(
+                "cancelled",
+                "CLIENT_DISCONNECTED",
+                "client disconnected before the score was delivered",
+                settings=settings_,
+                http_status=499,
+            ),
+        )
+
+    async def _gather_all(batcher: Batcher, entries: list[Entry]) -> list[Any]:
+        return await asyncio.gather(
+            *[batcher.wait(e) for e in entries], return_exceptions=True
+        )
+
     def _get_runtime(request: Request):
         """Return (settings, engine, batcher).
 
@@ -375,9 +411,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Multi-sequence envelope: each item still flows through the batcher.
         if explicit_multi or len(sequences) > 1:
             entries = [batcher.submit(seq, timeout_ms) for seq in sequences]
-            outs = await asyncio.gather(
-                *[batcher.wait(e) for e in entries], return_exceptions=True
+            disconnect = asyncio.create_task(_watch_disconnect(request))
+            gathered = asyncio.create_task(_gather_all(batcher, entries))
+            done, _ = await asyncio.wait(
+                {gathered, disconnect}, return_when=asyncio.FIRST_COMPLETED
             )
+            if disconnect in done and not gathered.done():
+                # Client went away: immediately drop every still-queued
+                # sequence of this request, even if sibling sequences already
+                # entered the running batch.  The running batch completes and
+                # keeps the inference slot; scores computed for this request
+                # afterwards are not delivered, and it is not a timeout.
+                batcher.handle_disconnect(entries)
+                await _cancel_task(gathered)
+                return _client_gone_response(settings_)
+            await _cancel_task(disconnect)
+            outs = gathered.result()
             results: list[dict[str, Any]] = []
             scores: list[float | None] = []
             any_timeout = False
@@ -435,8 +484,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     break
         client_rid = client_rid or query.get("request_id")
         entry = batcher.submit(sequences[0], timeout_ms, request_id=client_rid)
+        disconnect = asyncio.create_task(_watch_disconnect(request))
+        waiter = asyncio.create_task(batcher.wait(entry))
+        done, _ = await asyncio.wait(
+            {waiter, disconnect}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if disconnect in done and not waiter.done():
+            # Client went away: remove the sequence if it is still queued;
+            # if it already entered the running batch the inference completes
+            # but the score is not delivered (and not counted as a timeout).
+            batcher.handle_disconnect([entry])
+            await _cancel_task(waiter)
+            return _client_gone_response(settings_)
+        await _cancel_task(disconnect)
         try:
-            result = await batcher.wait(entry)
+            result = waiter.result()
         except asyncio.TimeoutError:
             sc = settings_.timeout_status_code
             return JSONResponse(

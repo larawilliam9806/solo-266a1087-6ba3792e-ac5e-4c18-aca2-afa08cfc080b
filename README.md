@@ -8,6 +8,10 @@
 - 请求带 `timeout_ms` 截止时间：到期立即返回超时（默认 HTTP `408`）。
 - 尚未送入模型的超时请求直接从队列剔除，不参与推理。
 - 请求在批次推理过程中到期：ONNX 推理继续，批内其他请求照常拿到各自分数。
+- 采样端断连：读完请求体后一旦连接断开，该请求仍在排队的所有序列立即从队列
+  移除（即使同请求的其他序列已进入当前批次）；已开始的批次继续跑完并仍独占
+  推理槽，批内仍在线且未超时的请求照常拿到分数；断连后为该请求算出的分数不计入
+  `scores_delivered`，断连也不计作超时（`/stats` 用 `disconnected` 计数）。
 - 同一时刻最多只有一批在推理（单 worker + 单线程推理槽）。
 - 零填充不影响分数：批推理结果与每条单独推理**完全一致（bit-identical）**。
 - 自带可本地运行的示例 ONNX 模型（`models/anomaly_model.onnx`，由 `scripts/make_model.py` 生成）。
@@ -123,6 +127,11 @@ pytest -q
 返回合批器内部计数与最近批次（批次号、大小、各序列长度、补齐后元素数、
 预算、耗时、批内到期数等）。`/metrics` 按 `Accept` 头或 `?format=prom`
 额外提供 Prometheus 文本格式。
+
+关键计数：`submitted`（受理）、`completed`（完成推理）、`scores_delivered`
+（实际交付分数）、`timeouts_queued` / `timeouts_running`（排队/批内超时）、
+`disconnected`（客户端断连时被剔除或标记的序列数）。断连的序列不计入
+`scores_delivered`，也不计入任何超时计数。
 
 ---
 

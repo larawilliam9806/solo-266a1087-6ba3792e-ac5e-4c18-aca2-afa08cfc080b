@@ -94,3 +94,59 @@ def test_sum_budget_mode():
     packed, left = asyncio.run(scenario())
     assert packed == [6, 3]
     assert left == [2]
+
+
+def test_disconnect_removes_queued_entry_without_timeout():
+    async def scenario():
+        settings = replace(get_settings(), pack_policy="skip", max_elements=100)
+        b = Batcher(settings, engine=None)  # type: ignore[arg-type]
+        gone = make_entry(b, 3)
+        alive = make_entry(b, 4)
+        b._queue.extend([gone, alive])
+        b.handle_disconnect([gone])
+        assert gone.state == "cancelled"
+        assert gone.client_alive is False
+        assert gone.future.cancelled()
+        assert list(b._queue) == [alive]
+        # A disconnect is not a timeout.
+        assert b.disconnected == 1
+        assert b.timeouts_queued == 0
+        batch = b._pack()
+        return [e.length for e in batch], b.timeouts_queued
+
+    packed, timeouts = asyncio.run(scenario())
+    assert packed == [4]
+    assert timeouts == 0
+
+
+def test_disconnect_marks_running_entry_but_batch_continues():
+    async def scenario():
+        settings = replace(get_settings())
+        b = Batcher(settings, engine=None)  # type: ignore[arg-type]
+        entry = make_entry(b, 3)
+        entry.state = "running"
+        b.handle_disconnect([entry])
+        # Still running: the started batch runs to completion ...
+        assert entry.state == "running"
+        # ... but it is marked so the score is not counted as delivered,
+        # and the disconnect is not counted as a timeout.
+        assert entry.client_alive is False
+        assert b.disconnected == 1
+        assert b.timeouts_running == 0
+
+    asyncio.run(scenario())
+
+
+def test_disconnect_after_timeout_does_not_double_count():
+    async def scenario():
+        settings = replace(get_settings())
+        b = Batcher(settings, engine=None)  # type: ignore[arg-type]
+        entry = make_entry(b, 3)
+        b._queue.append(entry)
+        b._handle_client_timeout(entry)  # deadline wins first
+        assert b.timeouts_queued == 1
+        b.handle_disconnect([entry])  # late disconnect notification
+        assert b.timeouts_queued == 1  # unchanged
+        assert b.disconnected == 0  # already gone: nothing left to drop
+
+    asyncio.run(scenario())

@@ -18,6 +18,13 @@ Rules implemented (see README for the full contract):
   sent to the model.  If the request is already part of a running batch the
   ONNX call runs to completion; the other requests in the batch still receive
   their scores.
+* Client disconnects are reported by the HTTP layer via
+  :meth:`Batcher.handle_disconnect`.  Every sequence of that request still
+  queued is removed immediately -- even if sibling sequences of the same
+  request already entered the running batch.  A batch that has started runs
+  to completion and keeps the exclusive inference slot; scores produced for
+  the disconnected request afterwards are not counted as delivered, and a
+  disconnect is never counted as a timeout.
 """
 from __future__ import annotations
 
@@ -28,7 +35,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -47,7 +54,7 @@ class Entry:
     deadline: float  # asyncio loop time
     future: asyncio.Future
     created_at: float
-    state: str = "queued"  # queued | running | done | timeout | failed
+    state: str = "queued"  # queued | running | done | timeout | cancelled | failed
     client_alive: bool = True
     deadline_reported: bool = False
     batch_id: str | None = None
@@ -113,6 +120,7 @@ class Batcher:
         self.total_items_inferred = 0
         self.timeouts_queued = 0
         self.timeouts_running = 0
+        self.disconnected = 0
         self.rejected_oversize = 0
         self.submitted = 0
         self.completed = 0
@@ -218,6 +226,42 @@ class Batcher:
                 )
         # state == done: result landed before/at cancellation; nothing to do.
 
+    def handle_disconnect(self, entries: Iterable[Entry]) -> None:
+        """The HTTP client went away: act on every sequence it submitted.
+
+        * Sequences still queued are removed from the queue immediately --
+          even if sibling sequences of the same request already entered the
+          batch currently running.
+        * Sequences already running stay in their batch: the inference that
+          has started runs to completion (keeping the exclusive inference
+          slot), but the score produced for them is not counted as delivered.
+
+        A disconnect is not a timeout: the timeout counters are untouched.
+        """
+        for entry in entries:
+            entry.client_alive = False
+            if entry.state == "queued":
+                entry.state = "cancelled"
+                try:
+                    self._queue.remove(entry)
+                except ValueError:
+                    pass
+                if not entry.future.done():
+                    entry.future.cancel()
+                self.disconnected += 1
+                logger.info(
+                    "request %s dropped: client disconnected while queued (len=%s)",
+                    entry.id,
+                    entry.length,
+                )
+            elif entry.state == "running":
+                self.disconnected += 1
+                logger.info(
+                    "request %s client disconnected during inference; batch continues",
+                    entry.id,
+                )
+            # state == done/timeout/cancelled/failed: nothing left to do.
+
     # ------------------------------------------------------------------ packing
     def _fits(self, count: int, current_max: int, current_sum: int, length: int) -> bool:
         s = self.settings
@@ -247,7 +291,12 @@ class Batcher:
         blocked = False
 
         for entry in self._queue:
-            if entry.state == "timeout" or not entry.client_alive or entry.deadline <= now:
+            if entry.state == "cancelled" or not entry.client_alive:
+                # Client disconnected: drop silently, never count as a timeout.
+                # (handle_disconnect removes queued entries eagerly; this is a
+                # safety net for anything observed here before that removal.)
+                continue
+            if entry.state == "timeout" or entry.deadline <= now:
                 if entry.state != "timeout":
                     self._expire_before_model(entry)
                 # It is excluded from leftovers -> removed without inference.
@@ -329,10 +378,14 @@ class Batcher:
                     entry.state = "done"
                     entry.batch_size = len(batch)
                     self.completed += 1
-                    if entry.timed_out_while_running or not entry.client_alive:
+                    if entry.timed_out_while_running:
+                        # Deadline hit mid-inference: expired inside the batch.
                         expired_inside += 1
-                    else:
+                    elif entry.client_alive:
                         self.scores_delivered += 1
+                    # else: client disconnected before this score was computed.
+                    # The score is not delivered and the disconnect is not
+                    # counted as a timeout.
                     if not entry.future.done():
                         entry.future.set_result(result)
 
@@ -389,6 +442,8 @@ class Batcher:
             "timeouts_waiting": self.timeouts_queued,
             "timeouts_running": self.timeouts_running,
             "timeouts_in_batch": self.timeouts_running,
+            "disconnected": self.disconnected,
+            "client_disconnected": self.disconnected,
             "rejected_oversize": self.rejected_oversize,
             "oversize_rejected": self.rejected_oversize,
             "failed": self.failed,
